@@ -19,8 +19,9 @@ export async function recommendationRoutes(app: FastifyInstance) {
         description:
           "Returns a ranked list of items to suggest for an order at an outlet. For an identified customer it is " +
           "that customer's favourites, followed by items often ordered with them; for an anonymous customer, or one " +
-          "with nothing personal to show, it is the items popular at the outlet. All are for the requested `daypart`, " +
-          "or the whole day when none is sent. Favourites that go with an item in the cart come first, and the rest " +
+          "with nothing personal to show, it is the items popular at the outlet. All are for the time-of-day period " +
+          "`orderedAt` falls in (returned as `daypart`), or the whole day when `orderedAt` is missing, falls outside every " +
+          "period, or the brand has no periods. Favourites that go with an item in the cart come first, and the rest " +
           "follow in the customer's usual order. When you ask for 2 or more items, one slot is kept for a related " +
           "item when there is one. For an identified customer, an item shown and not accepted moves below the items " +
           "not shown recently for a while (set per brand), so the same favourite is not first every time. Items in " +

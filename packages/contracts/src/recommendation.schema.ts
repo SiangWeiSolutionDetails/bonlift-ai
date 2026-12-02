@@ -36,15 +36,17 @@ export const RecommendationRequestSchema = Type.Object(
       description: "The outlet the order is placed at. Must belong to the brand of the API key.",
       examples: ["3f6c2a9e-8d1b-4c57-9a0e-2b7d4f1e6c35"],
     }),
-    // Matched exactly against the stored daypart names; missing is all_day. An unknown name returns no items.
-    daypart: Type.Optional(
+    // Only the wall-clock time as written is used (no time zone conversion), the same clock order times are read on.
+    orderedAt: Type.Optional(
       Type.String({
-        minLength: 1,
+        format: "date-time",
         description:
-          "The time-of-day period of the order, such as breakfast or lunch, using the names configured for the brand. " +
-          "Both popular items and the customer's favourites are taken from this period. Missing means the whole " +
-          "day. A name the brand has not configured returns no items.",
-        examples: ["lunch"],
+          "When the order is placed, as the outlet's local date and time with its UTC offset. The offset is not used " +
+          "to convert the time: the time as written picks the brand's time-of-day period (such as breakfast or " +
+          "lunch), so send the outlet's local time; a UTC time picks the wrong period. Both popular items and the " +
+          "customer's favourites are taken from that period. Missing, a time outside every configured period, or a " +
+          "brand with no periods means the whole day. The response's `daypart` says which period was served.",
+        examples: ["2026-12-02T12:30:00+08:00"],
       }),
     ),
     // Removed from the results.
@@ -117,9 +119,9 @@ export const RecommendationReasonSchema = Type.Union(
   ],
   {
     description:
-      "Why the item is recommended: `frequently_ordered` is one of this customer's favourites in the requested " +
+      "Why the item is recommended: `frequently_ordered` is one of this customer's favourites in the served " +
       "`daypart`, `related_to_favourite` is often ordered with this customer's favourites but is not one of them, " +
-      "`popular_at_outlet` is popular at this outlet in the requested `daypart`. `goes_with_cart` is not sent at " +
+      "`popular_at_outlet` is popular at this outlet in the served `daypart`. `goes_with_cart` is not sent at " +
       "the moment. New reasons may be added: treat an unknown reason as a generic recommendation.",
   },
 );
@@ -229,8 +231,8 @@ export const RecommendationResponseSchema = Type.Object(
     }),
     daypart: Type.Union([Type.String(), Type.Null()], {
       description:
-        "The time-of-day period served: the requested `daypart`, or `all_day` when none was sent. " +
-        "Null when nothing is served, e.g. for an unknown outlet.",
+        "The time-of-day period served: the one `orderedAt` falls in, or `all_day` when `orderedAt` is missing, " +
+        "falls outside every period, or the brand has none. Null when nothing is served, e.g. for an unknown outlet.",
       examples: ["lunch"],
     }),
     items: Type.Array(RecommendationItemSchema, {

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ValidationError } from "../errors.js";
 import { hashCustomerId } from "../utils/customerIdHash.js";
 import { pgResult } from "../utils/pg.test-helpers.js";
-import { getRecommendations } from "./recommendation.service.js";
+import { getRecommendations, toLocalTime } from "./recommendation.service.js";
 
 const OUTLET_ID = "11111111-1111-1111-1111-111111111111";
 const BRAND_ID = "33333333-3333-3333-3333-333333333333";
@@ -84,7 +84,7 @@ async function servedItem(row: Record<string, unknown>) {
 }
 
 function queryParams(overrides: Record<number, unknown> = {}) {
-  const params: unknown[] = [OUTLET_ID, "all_day", [], null, BRAND_ID, [], null, []];
+  const params: unknown[] = [OUTLET_ID, null, [], null, BRAND_ID, [], null, []];
   for (const [index, value] of Object.entries(overrides)) {
     params[Number(index) - 1] = value;
   }
@@ -231,21 +231,21 @@ describe("getRecommendations", () => {
     );
   });
 
-  it("passes the requested daypart", async () => {
+  it("passes the order's local time as written", async () => {
     queryMock.mockResolvedValueOnce(pgResult([]));
 
-    await recommend({ ...REQUEST, daypart: "Lunch" });
+    await recommend({ ...REQUEST, orderedAt: "2026-12-02T12:30:45+08:00" });
 
     expect(queryMock).toHaveBeenCalledWith(
       expect.any(String),
-      queryParams({ 2: "Lunch" }),
+      queryParams({ 2: "12:30:00" }),
     );
   });
 
-  it("ignores a time sent by an older caller and serves the whole day", async () => {
+  it("ignores a daypart name sent by an older caller and serves the whole day", async () => {
     queryMock.mockResolvedValueOnce(pgResult([]));
 
-    await recommend({ ...REQUEST, at: "2026-11-02T12:30:00+08:00" });
+    await recommend({ ...REQUEST, daypart: "Lunch" });
 
     expect(queryMock).toHaveBeenCalledWith(expect.any(String), queryParams());
   });
@@ -312,7 +312,7 @@ describe("getRecommendations", () => {
   it("returns the run with no items when the daypart has no stored items", async () => {
     queryMock.mockResolvedValueOnce(pgResult([itemRow(null, "Supper")]));
 
-    expect(await recommend({ ...REQUEST, daypart: "Supper" })).toStrictEqual({
+    expect(await recommend({ ...REQUEST, orderedAt: "2026-12-02T23:00:00+08:00" })).toStrictEqual({
       recommendationId: null,
       runId: RUN_ID,
       customerRunId: null,
@@ -373,7 +373,9 @@ describe("getRecommendations", () => {
   it.each([
     ["outletId is not a uuid", { ...REQUEST, outletId: "outlet-1" }],
     ["cart is missing", { outletId: OUTLET_ID }],
-    ["daypart is blank", { ...REQUEST, daypart: "" }],
+    ["orderedAt has no offset", { ...REQUEST, orderedAt: "2026-12-02T12:30:00" }],
+    ["orderedAt is only a time", { ...REQUEST, orderedAt: "12:30" }],
+    ["orderedAt is blank", { ...REQUEST, orderedAt: "" }],
     ["limit is above 50", { ...REQUEST, limit: 51 }],
     ["exclude has more than 200 items", { ...REQUEST, exclude: Array(201).fill("A") }],
     ["exclude has a blank item id", { ...REQUEST, exclude: [""] }],
@@ -482,11 +484,27 @@ describe("getRecommendations", () => {
   });
 });
 
+describe("toLocalTime", () => {
+  it.each([
+    ["a positive offset", "2026-12-02T12:30:45+08:00", "12:30:00"],
+    ["UTC", "2026-12-02T12:30:00Z", "12:30:00"],
+    ["a negative offset and fractional seconds", "2026-12-02T23:59:59.999-05:00", "23:59:00"],
+    ["a lower-case separator", "2026-12-02t07:05:00+08:00", "07:05:00"],
+    ["a leap second", "2026-12-31T07:59:60+08:00", "07:59:00"],
+  ])("keeps the wall-clock minute as written with %s", (_name, orderedAt, expected) => {
+    expect(toLocalTime(orderedAt)).toBe(expected);
+  });
+
+  it("returns null when no time is sent", () => {
+    expect(toLocalTime(undefined)).toBeNull();
+  });
+});
+
 describe("getRecommendations serve", () => {
   it("identifies a response with items and returns its serve, items in rank order", async () => {
     queryMock.mockResolvedValueOnce(pgResult([itemRow("A"), itemRow("B")]));
 
-    const { response, serve } = await serveFor({ ...IDENTIFIED_REQUEST, daypart: "Lunch" });
+    const { response, serve } = await serveFor({ ...IDENTIFIED_REQUEST, orderedAt: "2026-12-02T12:30:00+08:00" });
 
     expect(response.recommendationId).toMatch(/^[0-9a-f-]{36}$/);
     expect(serve).toStrictEqual({

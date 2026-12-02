@@ -16,6 +16,9 @@ const SECRET = readCustomerIdSecret();
 // Stored ids are hashed, so the scores hold the hash and requests send the plain mobile number.
 const CUSTOMER_ID = "6591234567";
 const CUSTOMER_HASH = hashCustomerId(SECRET, CUSTOMER_ID);
+// Order times in the configured breakfast (06:00-11:00) and dinner (17:00-22:00).
+const BREAKFAST = "2026-12-02T08:00:00+08:00";
+const DINNER = "2026-12-02T19:00:00+08:00";
 
 async function recommend(pool: Parameters<typeof getRecommendations>[0], log: typeof silentLog, brand: string,
   request: Parameters<typeof getRecommendations>[3]) {
@@ -104,14 +107,14 @@ async function storeAffinity(
 }
 
 async function recommendedItemIds(
-  daypart?: string,
+  orderedAt?: string,
   request: Partial<Parameters<typeof getRecommendations>[3]> = {},
 ): Promise<string[]> {
   const response = await recommend(getTestPool(), silentLog, brandId, {
     outletId,
     cart: [],
     customerId: CUSTOMER_ID,
-    daypart,
+    orderedAt,
     limit: 10,
     ...request,
   });
@@ -164,25 +167,25 @@ beforeEach(async () => {
 });
 
 describe("getRecommendations (integration)", () => {
-  it("serves only the customer's favourites for the requested daypart", async () => {
-    expect(await recommendedItemIds("breakfast")).toEqual(["KAYA"]);
+  it("serves only the customer's favourites for the daypart the order time falls in", async () => {
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["KAYA"]);
   });
 
-  it("serves the customer's all_day favourites when no daypart is sent", async () => {
+  it("serves the customer's all_day favourites when no order time is sent", async () => {
     expect(await recommendedItemIds(undefined)).toEqual(["KAYA"]);
   });
 
   it("serves only popular items to an anonymous customer", async () => {
-    expect(await recommendedItemIds("breakfast", { customerId: undefined })).toEqual(["TOAST"]);
+    expect(await recommendedItemIds(BREAKFAST, { customerId: undefined })).toEqual(["TOAST"]);
     expect(await recommendedItemIds(undefined, { customerId: null })).toEqual(["TOAST", "RICE"]);
   });
 
   it("falls back to popular items when the customer has no favourites for the daypart", async () => {
-    expect(await recommendedItemIds("dinner")).toEqual(["RICE"]);
+    expect(await recommendedItemIds(DINNER)).toEqual(["RICE"]);
   });
 
   it("falls back to popular items for a customer with no scores", async () => {
-    expect(await recommendedItemIds("breakfast", { customerId: "6599999999" })).toEqual(["TOAST"]);
+    expect(await recommendedItemIds(BREAKFAST, { customerId: "6599999999" })).toEqual(["TOAST"]);
   });
 
   it.each([
@@ -190,20 +193,20 @@ describe("getRecommendations (integration)", () => {
     ["excluded", { exclude: ["KAYA"] }],
     ["not included", { include: ["TOAST"] }],
   ])("falls back to popular items when every favourite is %s", async (_name, request) => {
-    expect(await recommendedItemIds("breakfast", request)).toEqual(["TOAST"]);
+    expect(await recommendedItemIds(BREAKFAST, request)).toEqual(["TOAST"]);
   });
 
   describe("serving config", () => {
     it("falls back to popular items once a raised minimum of orders drops every favourite", async () => {
-      expect(await recommendedItemIds("breakfast")).toEqual(["KAYA"]);
+      expect(await recommendedItemIds(BREAKFAST)).toEqual(["KAYA"]);
 
       await createServingConfigVersion(getTestPool(), brandId, { minFavouriteOrders: 4 }, "test");
 
-      expect(await recommendedItemIds("breakfast")).toEqual(["TOAST"]);
+      expect(await recommendedItemIds(BREAKFAST)).toEqual(["TOAST"]);
     });
 
     it("marks best sellers from the latest config version", async () => {
-      expect((await servedItemsById({ daypart: "dinner" })).RICE.detail).toBeUndefined();
+      expect((await servedItemsById({ orderedAt: DINNER })).RICE.detail).toBeUndefined();
 
       await createServingConfigVersion(
         getTestPool(),
@@ -212,7 +215,7 @@ describe("getRecommendations (integration)", () => {
         "test",
       );
 
-      const items = await servedItemsById({ daypart: "dinner" });
+      const items = await servedItemsById({ orderedAt: DINNER });
 
       expect(items.RICE.detail).toStrictEqual({ bestSeller: true });
     });
@@ -239,17 +242,118 @@ describe("getRecommendations (integration)", () => {
     });
   });
 
-  it("returns no items for a daypart the brand has not configured", async () => {
-    const response = await recommend(getTestPool(), silentLog, brandId, {
-      outletId,
-      cart: [],
-      customerId: CUSTOMER_ID,
-      daypart: "supper",
-      limit: 10,
+  describe("daypart picked from the order time", () => {
+    // Points the published outlet run at the brand's latest config version, as a newer run on it would be.
+    async function useLatestConfigForOutletRun() {
+      await getTestPool().query(
+        `
+        UPDATE computation_runs r
+        SET calculation_config_version_id = (
+          SELECT v.id
+          FROM calculation_config_versions v
+          WHERE v.brand_id = r.brand_id
+            AND v.job_type = 'outlet_item_scores'
+          ORDER BY v.version DESC
+          LIMIT 1
+        )
+        WHERE r.id = $1
+        `,
+        [outletRunId],
+      );
+    }
+
+    async function servedAt(orderedAt: string) {
+      const response = await recommend(getTestPool(), silentLog, brandId, { outletId, cart: [], orderedAt, limit: 10 });
+      return { daypart: response.daypart, itemIds: response.items.map((item) => item.itemId) };
+    }
+
+    it.each([
+      ["at its start", "2026-12-02T06:00:00+08:00"],
+      ["inside it", "2026-12-02T10:59:59+08:00"],
+    ])("serves the daypart for a time %s", async (_name, orderedAt) => {
+      expect(await servedAt(orderedAt)).toStrictEqual({ daypart: "breakfast", itemIds: ["TOAST"] });
     });
 
-    expect(response.items).toEqual([]);
-    expect(response.daypart).toBe("supper");
+    it("serves the whole day one minute before a daypart starts", async () => {
+      expect(await servedAt("2026-12-02T05:59:00+08:00")).toStrictEqual({
+        daypart: "all_day",
+        itemIds: ["TOAST", "RICE"],
+      });
+    });
+
+    it("serves the customer's all_day favourites when the outlet has no published run", async () => {
+      await storeFavourites(customerRunId, [["all_day", "LAKSA", 2]]);
+      await getTestPool().query(
+        "DELETE FROM published_runs WHERE outlet_id = $1 AND job_type = 'outlet_item_scores'",
+        [outletId],
+      );
+
+      const response = await recommend(getTestPool(), silentLog, brandId, {
+        outletId,
+        cart: [],
+        customerId: CUSTOMER_ID,
+        orderedAt: BREAKFAST,
+        limit: 10,
+      });
+
+      expect(response.runId).toBeNull();
+      expect(response.daypart).toBe("all_day");
+      expect(response.items.map((item) => item.itemId)).toEqual(["KAYA", "LAKSA"]);
+    });
+
+    it("serves the whole day at a daypart's end time, which is not part of it", async () => {
+      expect(await servedAt("2026-12-02T11:00:00+08:00")).toStrictEqual({
+        daypart: "all_day",
+        itemIds: ["TOAST", "RICE"],
+      });
+    });
+
+    it("serves the whole day for a time between dayparts", async () => {
+      expect(await servedAt("2026-12-02T14:00:00+08:00")).toStrictEqual({
+        daypart: "all_day",
+        itemIds: ["TOAST", "RICE"],
+      });
+    });
+
+    it.each([
+      ["UTC", "2026-12-02T08:00:00Z"],
+      ["a negative offset", "2026-12-02T08:00:00.250-05:00"],
+    ])("reads the time as written with %s, without converting it", async (_name, orderedAt) => {
+      expect((await servedAt(orderedAt)).daypart).toBe("breakfast");
+    });
+
+    it("serves a daypart that crosses midnight on both sides of it", async () => {
+      await createOutletItemScoresCalculationConfigVersion(
+        getTestPool(),
+        brandId,
+        { dayparts: [{ name: "supper", start: "22:00", end: "02:00" }] },
+        "test",
+      );
+      await useLatestConfigForOutletRun();
+      await storeOutletScores(outletRunId, [["supper", "SATAY", 1]]);
+
+      expect(await servedAt("2026-12-02T23:30:00+08:00")).toStrictEqual({ daypart: "supper", itemIds: ["SATAY"] });
+      expect(await servedAt("2026-12-03T01:59:00+08:00")).toStrictEqual({ daypart: "supper", itemIds: ["SATAY"] });
+      expect((await servedAt("2026-12-03T02:00:00+08:00")).daypart).toBe("all_day");
+    });
+
+    it("serves the whole day when the run's config has no dayparts", async () => {
+      await createOutletItemScoresCalculationConfigVersion(getTestPool(), brandId, { dayparts: [] }, "test");
+      await useLatestConfigForOutletRun();
+
+      expect(await servedAt(BREAKFAST)).toStrictEqual({ daypart: "all_day", itemIds: ["TOAST", "RICE"] });
+    });
+
+    it("uses the published run's own dayparts, not a newer config's", async () => {
+      await createOutletItemScoresCalculationConfigVersion(
+        getTestPool(),
+        brandId,
+        { dayparts: [{ name: "brunch", start: "07:00", end: "13:00" }] },
+        "test",
+      );
+
+      expect((await servedAt(BREAKFAST)).daypart).toBe("breakfast");
+    });
   });
 
   describe("best sellers", () => {
@@ -265,7 +369,7 @@ describe("getRecommendations (integration)", () => {
     });
 
     it("marks the top 3 of a 10-item list as best sellers", async () => {
-      const items = await servedItemsById({ daypart: "dinner" });
+      const items = await servedItemsById({ orderedAt: DINNER });
 
       expect(items.RICE.detail).toStrictEqual({ bestSeller: true });
       expect(items.D3.detail).toStrictEqual({ bestSeller: true });
@@ -273,7 +377,7 @@ describe("getRecommendations (integration)", () => {
     });
 
     it("counts rank and list size on the stored list when exclude shrinks the served list", async () => {
-      const items = await servedItemsById({ daypart: "dinner", exclude: ["RICE"] });
+      const items = await servedItemsById({ orderedAt: DINNER, exclude: ["RICE"] });
 
       expect(items.D2).toStrictEqual({
         itemId: "D2",
@@ -285,7 +389,7 @@ describe("getRecommendations (integration)", () => {
     });
 
     it("counts the list size on the stored list when include shrinks the served list", async () => {
-      const items = await servedItemsById({ daypart: "dinner", include: ["D3", "D4"] });
+      const items = await servedItemsById({ orderedAt: DINNER, include: ["D3", "D4"] });
 
       expect(Object.values(items)).toStrictEqual([
         { itemId: "D3", rank: 1, reason: "popular_at_outlet", detail: { bestSeller: true } },
@@ -307,7 +411,7 @@ describe("getRecommendations (integration)", () => {
         outletId,
         cart: cartOf("BURGER"),
         customerId: CUSTOMER_ID,
-        daypart: "breakfast",
+        orderedAt: BREAKFAST,
         limit: 10,
         ...request,
       });
@@ -381,7 +485,7 @@ describe("getRecommendations (integration)", () => {
         const items = await servedItemsById({
           cart: cartOf("BURGER", "TEA", "APPLE", "PEAR"),
           customerId: CUSTOMER_ID,
-          daypart: "breakfast",
+          orderedAt: BREAKFAST,
         });
 
         expect(items.ROTI.detail).toStrictEqual({ basedOn: ["TEA", "APPLE", "BURGER"] });
@@ -398,7 +502,7 @@ describe("getRecommendations (integration)", () => {
       it("serves popular items to an anonymous customer in stored order, without basedOn", async () => {
         await storeAffinity(affinityRunId, [["BURGER", "RICE", 0.9]]);
 
-        const response = await recommendBreakfast({ customerId: undefined, daypart: undefined });
+        const response = await recommendBreakfast({ customerId: undefined, orderedAt: undefined });
 
         expect(response.affinityRunId).toBe(affinityRunId);
         expect(response.items).toStrictEqual([
@@ -426,7 +530,7 @@ describe("items the customer rejected (integration)", () => {
   it("does not serve a favourite the customer rejected within the window", async () => {
     await reject("KAYA", 29);
 
-    expect(await recommendedItemIds("breakfast")).toEqual(["TOAST"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["TOAST"]);
   });
 
   it("does not serve a popular item the customer rejected within the window", async () => {
@@ -438,21 +542,21 @@ describe("items the customer rejected (integration)", () => {
   it("serves a rejected item again once the window has passed", async () => {
     await reject("KAYA", 31);
 
-    expect(await recommendedItemIds("breakfast")).toEqual(["KAYA"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["KAYA"]);
   });
 
   it("suppresses nothing with a window of 0 days", async () => {
     await reject("KAYA", 0);
     await createServingConfigVersion(getTestPool(), brandId, { rejectionSuppressionDays: 0 }, "test");
 
-    expect(await recommendedItemIds("breakfast")).toEqual(["KAYA"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["KAYA"]);
   });
 
   it("suppresses an older rejection again after the window is lengthened", async () => {
     await reject("KAYA", 40);
     await createServingConfigVersion(getTestPool(), brandId, { rejectionSuppressionDays: 60 }, "test");
 
-    expect(await recommendedItemIds("breakfast")).toEqual(["TOAST"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["TOAST"]);
   });
 
   it("leaves other customers and anonymous requests unaffected", async () => {
@@ -481,7 +585,7 @@ describe("items the customer rejected (integration)", () => {
       pool,
       silentLog,
       brandId,
-      { outletId, cart: [], customerId: CUSTOMER_ID, daypart: "breakfast" },
+      { outletId, cart: [], customerId: CUSTOMER_ID, orderedAt: BREAKFAST },
       SECRET,
     );
     await recordRecommendationServe(pool, serve!, null);
@@ -504,7 +608,7 @@ describe("items the customer rejected (integration)", () => {
         rejected_item_ids: ["KAYA"],
       },
     ]);
-    expect(await recommendedItemIds("breakfast")).toEqual(["TOAST"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["TOAST"]);
   });
 });
 
@@ -517,7 +621,7 @@ async function serveAndRecord(request: ServeRequest = {}) {
     pool,
     silentLog,
     brandId,
-    { outletId, cart: [], customerId: CUSTOMER_ID, daypart: "breakfast", limit: 10, ...request },
+    { outletId, cart: [], customerId: CUSTOMER_ID, orderedAt: BREAKFAST, limit: 10, ...request },
     SECRET,
   );
   if (served.serve) {
@@ -562,15 +666,15 @@ describe("items shown before (integration)", () => {
     expect((await serveAndRecord({ limit: 1 })).response.items.map((item) => item.itemId)).toEqual(["KAYA"]);
     await closeFeedbackWindow();
 
-    expect(await recommendedItemIds("breakfast")).toEqual(["MILO", "KAYA"]);
-    expect(await recommendedItemIds("breakfast", { limit: 1 })).toEqual(["MILO"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["MILO", "KAYA"]);
+    expect(await recommendedItemIds(BREAKFAST, { limit: 1 })).toEqual(["MILO"]);
   });
 
   it("puts every shown favourite back in stored order once all were shown", async () => {
     await serveAndRecord();
     await closeFeedbackWindow();
 
-    expect(await recommendedItemIds("breakfast")).toEqual(["KAYA", "MILO"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["KAYA", "MILO"]);
   });
 
   it("serves an accepted favourite first again", async () => {
@@ -585,7 +689,7 @@ describe("items shown before (integration)", () => {
     );
 
     expect(await exposedItemIds()).toEqual([]);
-    expect(await recommendedItemIds("breakfast")).toEqual(["KAYA", "MILO"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["KAYA", "MILO"]);
   });
 
   it("keeps a shown item moved down when the customer accepts another one", async () => {
@@ -600,7 +704,7 @@ describe("items shown before (integration)", () => {
 
     expect(await exposedItemIds()).toEqual(["KAYA"]);
     await closeFeedbackWindow();
-    expect(await recommendedItemIds("breakfast")).toEqual(["MILO", "KAYA"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["MILO", "KAYA"]);
   });
 
   it("keeps an item shown within the feedback window in place, so the list is stable within a visit", async () => {
@@ -608,7 +712,7 @@ describe("items shown before (integration)", () => {
     await closeFeedbackWindow("1 hour 59 minutes");
 
     expect(await exposedItemIds()).toEqual(["KAYA"]);
-    expect(await recommendedItemIds("breakfast")).toEqual(["KAYA", "MILO"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["KAYA", "MILO"]);
   });
 
   it("uses the brand's latest feedback window", async () => {
@@ -616,17 +720,17 @@ describe("items shown before (integration)", () => {
     await serveAndRecord({ limit: 1 });
 
     await closeFeedbackWindow("29 minutes");
-    expect(await recommendedItemIds("breakfast")).toEqual(["KAYA", "MILO"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["KAYA", "MILO"]);
 
     await closeFeedbackWindow("31 minutes");
-    expect(await recommendedItemIds("breakfast")).toEqual(["MILO", "KAYA"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["MILO", "KAYA"]);
   });
 
   it("serves the stored order again once the cooldown has passed", async () => {
     await serveAndRecord({ limit: 1 });
     await getTestPool().query("UPDATE customer_item_exposures SET last_shown_at = now() - interval '25 hours'");
 
-    expect(await recommendedItemIds("breakfast")).toEqual(["KAYA", "MILO"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["KAYA", "MILO"]);
   });
 
   it("moves nothing with a cooldown of 0 hours", async () => {
@@ -636,33 +740,33 @@ describe("items shown before (integration)", () => {
     await closeFeedbackWindow();
 
     expect(await exposedItemIds()).toEqual(["KAYA"]);
-    expect(await recommendedItemIds("breakfast")).toEqual(["KAYA", "MILO"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["KAYA", "MILO"]);
   });
 
   it("puts a favourite not shown recently above one that goes with the cart", async () => {
     const affinityRunId = await publishRun("item_affinity");
     await storeAffinity(affinityRunId, [["BURGER", "MILO", 0.6]]);
-    const request = { cart: cartOf("BURGER"), daypart: "breakfast" };
-    expect(await recommendedItemIds("breakfast", request)).toEqual(["MILO", "KAYA"]);
+    const request = { cart: cartOf("BURGER"), orderedAt: BREAKFAST };
+    expect(await recommendedItemIds(BREAKFAST, request)).toEqual(["MILO", "KAYA"]);
 
     await serveAndRecord({ ...request, limit: 1 });
     await closeFeedbackWindow();
 
-    expect(await recommendedItemIds("breakfast", request)).toEqual(["KAYA", "MILO"]);
+    expect(await recommendedItemIds(BREAKFAST, request)).toEqual(["KAYA", "MILO"]);
   });
 
   it("moves a popular item shown to an identified customer below the others", async () => {
-    await serveAndRecord({ customerId: OTHER_CUSTOMER_ID, daypart: undefined, limit: 1 });
+    await serveAndRecord({ customerId: OTHER_CUSTOMER_ID, orderedAt: undefined, limit: 1 });
     await closeFeedbackWindow();
 
     expect(await recommendedItemIds(undefined, { customerId: OTHER_CUSTOMER_ID })).toEqual(["RICE", "TOAST"]);
   });
 
   it("records nothing for an anonymous request and never rotates one", async () => {
-    await serveAndRecord({ customerId: OTHER_CUSTOMER_ID, daypart: undefined, limit: 1 });
+    await serveAndRecord({ customerId: OTHER_CUSTOMER_ID, orderedAt: undefined, limit: 1 });
     await closeFeedbackWindow();
 
-    const anonymous = await serveAndRecord({ customerId: undefined, daypart: undefined, limit: 1 });
+    const anonymous = await serveAndRecord({ customerId: undefined, orderedAt: undefined, limit: 1 });
 
     expect(anonymous.serve).toBeNull();
     expect(anonymous.response.items.map((item) => item.itemId)).toEqual(["TOAST"]);
@@ -672,7 +776,7 @@ describe("items shown before (integration)", () => {
   });
 
   it("leaves other customers unaffected", async () => {
-    await serveAndRecord({ customerId: OTHER_CUSTOMER_ID, daypart: undefined, limit: 1 });
+    await serveAndRecord({ customerId: OTHER_CUSTOMER_ID, orderedAt: undefined, limit: 1 });
     await closeFeedbackWindow();
 
     expect(await recommendedItemIds(undefined, { customerId: "6598765432" })).toEqual(["TOAST", "RICE"]);
@@ -686,7 +790,7 @@ describe("items shown before (integration)", () => {
     );
     await closeFeedbackWindow();
 
-    expect(await recommendedItemIds("breakfast")).toEqual(["KAYA", "MILO"]);
+    expect(await recommendedItemIds(BREAKFAST)).toEqual(["KAYA", "MILO"]);
   });
 });
 
@@ -741,7 +845,7 @@ describe("items related to the customer's favourites (integration)", () => {
       outletId,
       cart: [],
       customerId: CUSTOMER_ID,
-      daypart: "breakfast",
+      orderedAt: BREAKFAST,
       limit: 10,
       ...request,
     });

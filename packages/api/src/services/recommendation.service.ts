@@ -15,15 +15,16 @@ import { assertValid } from "../utils/validate.js";
 // Callers word the reason from the first few cart items; a big cart would otherwise list every one.
 const MAX_BASED_ON = 3;
 
-// $1 = outlet id, $2 = daypart name, $3 = item ids to remove (cart and exclude), $4 = limit or NULL for all,
-// $5 = the API key's brand id, $6 = cart item ids, $7 = customer id or NULL, $8 = item ids allowed to be returned,
-// empty for any.
+// $1 = outlet id, $2 = the order's local time of day or NULL, $3 = item ids to remove (cart and exclude), $4 = limit
+// or NULL for all, $5 = the API key's brand id, $6 = cart item ids, $7 = customer id or NULL, $8 = item ids allowed to
+// be returned, empty for any.
 // Personal items for an identified customer: their favourites, then related items, which the brand's published item
 // affinity run says are often ordered with a favourite but are not favourites themselves. Popular items at the outlet
 // are served only when no personal item is left after the threshold and the cart, exclude and include filters. All
-// are read for the requested daypart only, matched exactly: every run also stores an all_day list, and an unknown
-// daypart matches nothing. A favourite in the cart or excluded still finds related items; a rejected one does not, so
-// based_on never names an item the customer rejected.
+// are read for the served daypart only: the published outlet run's own configured daypart that $2 falls in, half-open
+// [start, end) with start > end crossing midnight, or all_day (stored by every run) when $2 is NULL, falls outside
+// every daypart, the run's config has none, or the outlet has no published run. A favourite in the cart or excluded
+// still finds related items; a rejected one does not, so based_on never names an item the customer rejected.
 // Within each group, items shown to the customer within the brand's repeat cooldown go after the ones not shown;
 // accepting an item forgets that it was shown, and a cooldown of 0 hours moves nothing. A showing only counts once the
 // brand's feedback window has closed, so items shown during a visit keep their place and the list stays stable.
@@ -56,6 +57,22 @@ published AS (
     ON p.outlet_id = o.id
    AND p.job_type = 'outlet_item_scores'
   WHERE o.in_brand
+),
+served_daypart AS (
+  SELECT coalesce((
+    SELECT d.name
+    FROM published p
+    JOIN computation_runs r
+      ON r.id = p.run_id
+    JOIN outlet_item_scores_calculation_config_versions c
+      ON c.id = r.calculation_config_version_id
+    CROSS JOIN LATERAL jsonb_to_recordset(c.dayparts) AS d(name text, start time, "end" time)
+    WHERE CASE WHEN d.start < d."end"
+               THEN $2::time >= d.start AND $2::time < d."end"
+               ELSE $2::time >= d.start OR $2::time < d."end"
+          END
+    LIMIT 1
+  ), '${ALL_DAY_DAYPART}') AS name
 ),
 customer_run AS (
   SELECT p.run_id
@@ -115,10 +132,11 @@ cart_pairs AS (
 customer_favourites AS (
   SELECT s.rank, s.external_item_id
   FROM customer_run cr
+  CROSS JOIN served_daypart sd
   JOIN customer_item_scores s
     ON s.run_id = cr.run_id
    AND s.customer_external_id = $7
-   AND s.daypart = $2
+   AND s.daypart = sd.name
   CROSS JOIN serving_config sc
   WHERE s.n_orders >= sc.min_favourite_orders
 ),
@@ -161,10 +179,11 @@ popular AS (
     FROM outlet o
     JOIN published p
       ON TRUE
+    CROSS JOIN served_daypart sd
     JOIN outlet_item_scores s
       ON s.run_id = p.run_id
      AND s.outlet_id = o.id
-     AND s.daypart = $2
+     AND s.daypart = sd.name
   ) l
   WHERE l.external_item_id <> ALL($3)
     AND (cardinality($8::text[]) = 0 OR l.external_item_id = ANY($8))
@@ -212,10 +231,11 @@ served AS (
   ORDER BY position
   LIMIT $4
 )
-SELECT o.in_brand, p.run_id, cr.run_id AS customer_run_id, ar.run_id AS affinity_run_id, $2::text AS daypart,
+SELECT o.in_brand, p.run_id, cr.run_id AS customer_run_id, ar.run_id AS affinity_run_id, sd.name AS daypart,
        r.external_item_id, r.source, r.based_on, r.outlet_rank, r.outlet_list_size,
        sc.min_favourite_orders, sc.best_seller_max_rank, sc.best_seller_min_list_size
 FROM outlet o
+CROSS JOIN served_daypart sd
 LEFT JOIN published p
   ON TRUE
 LEFT JOIN customer_run cr
@@ -314,6 +334,13 @@ function isMissingServingConfig(first: ServedRow | undefined): boolean {
   return first?.in_brand === true && first.min_favourite_orders === null;
 }
 
+// The wall-clock time as written, offset ignored, the same clock order times are read on (D-T10). Daypart times are
+// whole minutes, so the seconds never change which daypart matches.
+export function toLocalTime(orderedAt: string | undefined): string | null {
+  const match = /[Tt](\d{2}):(\d{2})/.exec(orderedAt ?? "");
+  return match ? `${match[1]}:${match[2]}:00` : null;
+}
+
 function uniqueItemIds(itemIds: string[]): string[] {
   return [...new Set(itemIds)];
 }
@@ -372,7 +399,7 @@ async function serveResponse(
   try {
     const result = await pool.query<ServedRow>(SERVE_RECOMMENDATIONS_SQL, [
       request.outletId,
-      request.daypart ?? ALL_DAY_DAYPART,
+      toLocalTime(request.orderedAt),
       uniqueItemIds([...cartItemIds, ...(request.exclude ?? [])]),
       request.limit ?? null,
       brandId,

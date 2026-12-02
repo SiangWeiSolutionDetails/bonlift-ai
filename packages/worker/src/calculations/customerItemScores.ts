@@ -30,7 +30,7 @@ daypart_config AS (
   ORDER BY v.version DESC
   LIMIT 1
 ),
--- Every configured daypart, plus an all_day list for requests that send no daypart
+-- Every configured daypart, plus an all_day list for requests whose time falls outside every daypart (or send none)
 dayparts AS (
   SELECT d.name, d.start, d."end"
   FROM daypart_config

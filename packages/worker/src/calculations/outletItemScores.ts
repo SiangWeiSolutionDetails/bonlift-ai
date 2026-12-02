@@ -16,7 +16,7 @@ WITH run AS (
     ON c.id = r.calculation_config_version_id
   WHERE r.id = $1
 ),
--- Every configured daypart, plus a whole-day list (P3-D6) for requests that send no daypart
+-- Every configured daypart, plus a whole-day list (P3-D6) for requests whose time falls outside every daypart (or send none)
 dayparts AS (
   SELECT d.name, d.start, d."end"
   FROM run

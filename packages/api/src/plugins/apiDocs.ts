@@ -34,7 +34,11 @@ export function registerApiDocs(app: FastifyInstance) {
       // 1.13.0 restores `recommendationId` on the /v1/recommendations and /v1/item-affinity responses and as an
       // optional field on POST /v1/feedback, which links the feedback to that response for tracking. The customer's
       // preference is recorded either way.
-      info: { title: "BonLift AI Serving API", version: "1.13.0" },
+      // 2.0.0 replaces the `daypart` request field of /v1/recommendations with `orderedAt` (local date-time with its
+      // offset): the daypart is picked from the time as written, and the response's `daypart` says which one was
+      // served. A `daypart` still sent is ignored like any unknown field, so the whole day is served. Breaking, kept in
+      // /v1 because no partner calls it in production yet.
+      info: { title: "BonLift AI Serving API", version: "2.0.0" },
       components: {
         securitySchemes: {
           apiKey: { type: "apiKey", in: "header", name: "x-api-key" },
